@@ -7,6 +7,7 @@
 
 import os
 from datetime import datetime
+from typing import Any
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -27,6 +28,7 @@ from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from search import search_meilisearch  # Import the search function
 
 load_dotenv(override=True)
 
@@ -50,10 +52,15 @@ async def fetch_restaurant_recommendation(params: FunctionCallParams):
 system_instruction = """
 You are a helpful assistant who can answer questions and use tools.
 
-You have three tools available to you:
-1. get_current_weather: Use this tool to get the current weather in a specific location.
-2. get_restaurant_recommendation: Use this tool to get a restaurant recommendation in a specific location.
-3. google_search: Use this tool to search the web for information.
+You have one tool available: search_products.
+
+To use search_products, provide:
+- query (required): A string describing the furniture, e.g., "IKEA sofa".
+- category (optional): One of ['sofa', 'coffee-table', 'console', 'dining-table', 'dining-chair'].
+- min_price (optional): Minimum price as a number.
+- max_price (optional): Maximum price as a number.
+
+Use this tool when the user asks about products.
 """
 
 
@@ -64,10 +71,9 @@ transport_params = {
     "daily": lambda: DailyParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
-        # set stop_secs to something roughly similar to the internal setting
-        # of the Multimodal Live api, just to align events. This doesn't really
-        # matter because we can only use the Multimodal Live API's phrase
-        # endpointing, for now.
+        camera_in_enabled=False,
+        camera_out_enabled=False,
+        # Remove text_in_enabled and text_out_enabled as they are invalid
         vad_analyzer=SileroVADAnalyzer(params=VADParams(
             start_secs=0.2,
             stop_secs=0.5, 
@@ -99,54 +105,58 @@ transport_params = {
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info(f"Starting bot")
 
-    weather_function = FunctionSchema(
-        name="get_current_weather",
-        description="Get the current weather",
+    # Remove weather_function and restaurant_function
+
+    search_function = FunctionSchema(
+        name="search_products",
+        description='Search for specific furniture like "IKEA sofa"',
         properties={
-            "location": {
+            "query": {
                 "type": "string",
-                "description": "The city and state, e.g. San Francisco, CA",
+                "description": "The search query string, e.g., 'IKEA sofa' or 'modern coffee table'.\nThis is only a semantic search. Do not include verbs. Do not include price range in the query.",
             },
-            "format": {
+            "category": {
                 "type": "string",
-                "enum": ["celsius", "fahrenheit"],
-                "description": "The temperature unit to use. Infer this from the user's location.",
+                "enum": ["sofa", "coffee-table", "console", "dining-table", "dining-chair"],
+                "description": "Optional category filter",
+            },
+            "min_price": {
+                "type": "number",
+                "description": "Optional minimum price filter",
+            },
+            "max_price": {
+                "type": "number",
+                "description": "Optional maximum price filter",
             },
         },
-        required=["location", "format"],
+        required=["query"],
     )
-    restaurant_function = FunctionSchema(
-        name="get_restaurant_recommendation",
-        description="Get a restaurant recommendation",
-        properties={
-            "location": {
-                "type": "string",
-                "description": "The city and state, e.g. San Francisco, CA",
-            },
-        },
-        required=["location"],
-    )
-    search_tool = {"google_search": {}}
-    # KNOWN ISSUE: If using GeminiVertexLiveLLMService, it appears
-    # you cannot use the "google_search" tool alongside other tools.
-    # See https://github.com/googleapis/python-genai/issues/941.
+
+    # search_tool = {"google_search": {}}  # Remove this
     tools = ToolsSchema(
-        standard_tools=[weather_function, restaurant_function],
-        custom_tools={AdapterType.GEMINI: [search_tool]},
+        standard_tools=[search_function],
+        # Remove custom_tools
     )
 
     llm = GeminiLiveLLMService(
         api_key=os.getenv("GOOGLE_API_KEY") or "",
         system_instruction=system_instruction,
         tools=tools,
+        # model="models/gemini-2.0-flash-live-001",
+        model="models/gemini-live-2.5-flash-preview",
+        voice_id="Kore",
     )
 
-    llm.register_function("get_current_weather", fetch_weather_from_api)
-    llm.register_function("get_restaurant_recommendation", fetch_restaurant_recommendation)
+    async def search_products(params: FunctionCallParams):
+        query = params.arguments.get("query", "")
+        category = params.arguments.get("category") if "category" in params.arguments else None  # Explicit None handling for type safety
+        results = await search_meilisearch(query, category)
+        await params.result_callback({"results": results})
 
-    context = OpenAILLMContext(
-        [{"role": "user", "content": "Say hello."}],
-    )
+    llm.register_function("search_products", search_products)
+
+    context = OpenAILLMContext()
+
     context_aggregator = llm.create_context_aggregator(context)
 
     pipeline = Pipeline(
@@ -178,6 +188,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     async def on_client_disconnected(transport, client):
         logger.info(f"Client disconnected")
         await task.cancel()
+
+    # @transport.event_handler("on_app_message")
+    # async def on_app_message(transport, message: Any, sender: str):
+    #     logger.info(f"App message: {message}")
+    #     logger.info(f"Sender: {sender}")
 
     runner = PipelineRunner(handle_sigint=runner_args.handle_sigint)
 
